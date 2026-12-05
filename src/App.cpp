@@ -404,16 +404,41 @@ void App::Draw(const GameTimer& gt)
         }
     }
 
-    // ============================================
-    // LIGHTING PASS -> SceneColor (промежуточная текстура, а не back buffer)
-    // ============================================
-    mPost->TransitionToRenderTarget(mCommandList.Get());
 
+    // ============================================
+    // LIGHTING PASS -> Back Buffer
+    // ============================================
+
+    // Переводим back buffer в состояние Render Target
+    auto transition = CD3DX12_RESOURCE_BARRIER::Transition(
+        CurrentBackBuffer(),
+        D3D12_RESOURCE_STATE_PRESENT,
+        D3D12_RESOURCE_STATE_RENDER_TARGET
+    );
+
+    mCommandList->ResourceBarrier(1, &transition);
+
+    // Очищаем экран
     const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    const D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv = mPost->SceneColorRtv();
-    mCommandList->ClearRenderTargetView(sceneRtv, black, 0, nullptr);
-    mCommandList->OMSetRenderTargets(1, &sceneRtv, true, nullptr);
 
+    mCommandList->ClearRenderTargetView(
+        CurrentBackBufferView(),
+        black,
+        0,
+        nullptr
+    );
+
+    // Теперь освещение рисуется сразу в back buffer
+    auto backBufferRtv = CurrentBackBufferView();
+
+    mCommandList->OMSetRenderTargets(
+        1,
+        &backBufferRtv,
+        TRUE,
+        nullptr
+    );
+
+    // Deferred Lighting Pass
     mRenderSystem->EndFrame(
         mCommandList.Get(),
         mCbvHeap.Get(),
@@ -424,27 +449,18 @@ void App::Draw(const GameTimer& gt)
         mLightBuffer->Resource()->GetGPUVirtualAddress(),
         (UINT)mLights.size(),
         mShadowMap->Srv(),
-        mCascadeCB->Resource()->GetGPUVirtualAddress());
+        mCascadeCB->Resource()->GetGPUVirtualAddress()
+    );
 
-    mPost->TransitionToShaderResource(mCommandList.Get());
+    // Возвращаем back buffer в состояние Present
+    transition = CD3DX12_RESOURCE_BARRIER::Transition(
+        CurrentBackBuffer(),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PRESENT
+    );
 
-    // ============================================
-    // POST-PROCESS PASS: SceneColor + G-Buffer -> back buffer
-    // ============================================
-    auto transition = CD3DX12_RESOURCE_BARRIER::Transition(CurrentBackBuffer(),
-        D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     mCommandList->ResourceBarrier(1, &transition);
 
-    // G-Buffer после EndFrame уже в состоянии чтения; его SRV лежат в слотах 2..4.
-    // Execute сам делает bloom-проходы и затем рисует финальный кадр в back buffer.
-    CD3DX12_GPU_DESCRIPTOR_HANDLE gBufferSrv(
-        mCbvHeap->GetGPUDescriptorHandleForHeapStart(), kGBufferSrvBase, descriptorSize);
-    mPost->Execute(mCommandList.Get(), mCbvHeap.Get(), gBufferSrv,
-        CurrentBackBufferView(), mScreenViewport, mScissorRect);
-
-    transition = CD3DX12_RESOURCE_BARRIER::Transition(CurrentBackBuffer(),
-        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-    mCommandList->ResourceBarrier(1, &transition);
 
     mParticles->EndFrame(mCommandList.Get());   // ресурсы -> COMMON, swap Append/Consume
 
