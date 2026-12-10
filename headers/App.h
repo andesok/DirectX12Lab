@@ -24,8 +24,7 @@ using namespace DirectX;
 using namespace DirectX::PackedVector;
 
 static constexpr UINT kCBVSlot = 0;
-static constexpr UINT kShadowSrvSlot = 1;    // свободный слот кучи -> SRV карты теней
-static constexpr UINT kGBufferSrvBase = 2;
+static constexpr UINT kShadowSrvSlot = 1;    static constexpr UINT kGBufferSrvBase = 2;
 static constexpr UINT kTextureSrvBase = 5;
 
 struct MeshTexture
@@ -53,7 +52,7 @@ struct SubMeshTextures
     std::wstring albedoPath;
     std::wstring normalPath;
     std::wstring heightPath;
-    int arrayIndex = -1;  // Индекс в Texture2DArray для альбедо
+    int arrayIndex = -1;
 };
 struct SubMeshInfo {
     std::string name;
@@ -73,7 +72,6 @@ struct Vertex
     UINT TexIndex;
 };
 
-// Один объект сцены (сабмеш Sponza или разбросанный куб)
 struct SceneObject
 {
     MeshGeometry* Mesh = nullptr;
@@ -82,30 +80,25 @@ struct SceneObject
     INT  BaseVertexLocation = 0;
     UINT SRVIndex = 0;
     XMFLOAT4X4 World = MathHelper::Identity4x4();
-    BoundingBox Bounds;          // AABB в мировых координатах
-    bool IsWell = false;         // рисуется тесселяцией, если она включена
-    bool IsScatter = false;      // один из разбросанных кубов
+    BoundingBox Bounds;
+    bool IsWell = false;
+    bool IsScatter = false;
 };
 
-// ===== Каскадные тени =====
 static constexpr UINT kCascadeCount = 4;
 static constexpr UINT kShadowMapSize = 2048;
-static constexpr float kCameraFovY = 0.785398163f; // 0.25 * Pi
-static constexpr float kCameraNear = 1.0f;     // было 0.1: дальняя плоскость теперь далеко (ландшафт), нужна точность глубины
-
-// b0 в shadow_vs.hlsl (записывается один раз — сцена статична)
+static constexpr float kCameraFovY = 0.785398163f;
+static constexpr float kCameraNear = 1.0f;     
 struct ShadowObjectConstants
 {
     XMFLOAT4X4 World = MathHelper::Identity4x4();
 };
 
-// b1 в shadow_vs.hlsl (по одному на каскад)
 struct ShadowPassConstants
 {
     XMFLOAT4X4 LightViewProj = MathHelper::Identity4x4();
 };
 
-// b1 в deferred_ps.hlsl — раскладка совпадает с cbCascades
 struct CascadeConstants
 {
     XMFLOAT4X4 LightViewProj[4];
@@ -150,12 +143,7 @@ private:
     void BuildSampler();
 
     void BuildModelGeometry(std::string modelPath, std::string baseDir);
-    void BuildModelGeometryLegacy(std::string modelPath, std::string baseDir);
-    void LoadTextureToArray(const std::wstring& path, UINT arrayIndex);
-    void CreateTextureArraySRV();
-    void LoadAllTexturesLegacy();
 
-    void BuildScatterGeometry();
     void BuildSceneObjects();
     void UpdateCulling(float totalTime);
     bool WasKeyPressed(int vkey);
@@ -217,85 +205,79 @@ private:
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mTextureUploadKeepAlive;
     std::vector<MeshTexture> mTextures;
 
-    UINT mTextureCount = 0;                        // Количество текстур в массиве
-    UINT mTextureWidth = 0;                       // Ширина текстур (все одинаковые)
-    UINT mTextureHeight = 0;                      // Высота текстур (все одинаковые)
+    UINT mTextureCount = 0;
+    UINT mTextureWidth = 0;
+    UINT mTextureHeight = 0;
     DXGI_FORMAT mTextureFormat = DXGI_FORMAT_UNKNOWN;
 
-    // Временные ресурсы для загрузки
     std::vector<SubMeshTextures> mSubMeshTextures;
     ComPtr<ID3D12Resource> mAlbedoArray;
     ComPtr<ID3D12Resource> mNormalArray;
     ComPtr<ID3D12Resource> mHeightArray;
 
-    static constexpr UINT kScatterCount = 5000;   // уменьшите, если ноутбук не тянет
-
+    static constexpr UINT kScatterCount = 5000;   
     XMFLOAT3 mSceneMin = { 0.0f, 0.0f, 0.0f };
     XMFLOAT3 mSceneMax = { 0.0f, 0.0f, 0.0f };
 
-    std::unique_ptr<MeshGeometry> mScatterGeo;     // куб для разбрасывания
-    std::vector<SceneObject> mSceneObjects;        // все объекты сцены
-    std::vector<UINT> mVisibleObjects;             // индексы видимых в этом кадре
-    std::vector<RenderItem> mDrawList;             // что рисуем в этом кадре
+    std::unique_ptr<MeshGeometry> mScatterGeo;
+    std::vector<SceneObject> mSceneObjects;
+    std::vector<UINT> mVisibleObjects;std::vector<RenderItem> mDrawList;
 
     Octree mOctree;
     Frustum mCullFrustum;
     CullStats mCullStats;
     double mCullTimeMs = 0.0;
 
-    bool mFrustumCullingEnabled = true;   // клавиша C
-    bool mUseOctree = true;               // клавиша O
-    bool mFreezeFrustum = false;          // клавиша F — «заморозить» пирамиду для отладки
+    bool mFrustumCullingEnabled = true;
+    bool mUseOctree = true;
+    bool mFreezeFrustum = false;
     XMFLOAT4X4 mFrozenViewProj = MathHelper::Identity4x4();
 
     bool mKeyWasDown[256] = {};
-
-    // Доп. задание: кубы рисуются только в карту теней, на экран — нет (клавиша I)
-    bool mCubesShadowOnly = false;
 
     void BuildPostProcess();
     void UpdatePostProcess();
 
     std::unique_ptr<PostProcess> mPost;
-    UINT mPostSrvSlot = 0;          // SRV SceneColor в mCbvHeap (после дескрипторов частиц)
-    bool mBloomEnabled = false;      // клавиша 1
-    bool mChromaticEnabled = false;  // клавиша 2
-    int  mPostDebugView = 0;        // клавиша 3: итог / альбедо / нормали / расстояние / bloom
+    UINT mPostSrvSlot = 0;
+    bool mBloomEnabled = false;
+    bool mChromaticEnabled = false;
+    int  mPostDebugView = 0;
 
     std::unique_ptr<CascadedShadowMap> mShadowMap;
-    std::unique_ptr<UploadBuffer<ShadowObjectConstants>> mShadowObjectCB; // World для каждого объекта
-    std::unique_ptr<UploadBuffer<ShadowPassConstants>> mShadowPassCB;     // ViewProj каждого каскада
-    std::unique_ptr<UploadBuffer<CascadeConstants>> mCascadeCB;           // для прохода освещения
+    std::unique_ptr<UploadBuffer<ShadowObjectConstants>> mShadowObjectCB;
+    std::unique_ptr<UploadBuffer<ShadowPassConstants>> mShadowPassCB;
+    std::unique_ptr<UploadBuffer<CascadeConstants>> mCascadeCB;
 
     std::vector<RenderItem> mShadowDrawLists[kCascadeCount];
     std::vector<UINT> mShadowCasters;
     UINT mShadowCasterCount[kCascadeCount] = {};
 
-    bool  mShadowsEnabled = true;    // H
-    bool  mShowCascades = false;     // V
-    int   mPcfRadius = 1;            // P: 0 (без PCF) -> 1 (3x3) -> 2 (5x5) -> 3 (7x7)
-    float mCascadeLambda = 0.75f;    // [ и ] : 0 = равномерно, 1 = логарифмически
-    float mShadowNear = 5.0f;        // диапазон теней в единицах сцены
+    bool  mShadowsEnabled = true;
+    bool  mShowCascades = false;
+    int   mPcfRadius = 1;
+    float mCascadeLambda = 0.75f;
+    float mShadowNear = 5.0f;
     float mShadowFar = 4000.0f;
 
-    float mSunAzimuth = 0.3f;        // стрелки влево/вправо
-    float mSunElevation = 1.2f;      // стрелки вверх/вниз (радианы над горизонтом)
+    float mSunAzimuth = 0.3f;
+    float mSunElevation = 1.2f;
     XMFLOAT3 mSunDir = { 0.0f, -1.0f, 0.0f };
 
     static constexpr UINT kMaxParticles = 200000;
     std::unique_ptr<ParticleSystem> mParticles;
     FountainSettings mFountain;
-    UINT mParticleDescriptorBase = 0;   // первый из 4 UAV-дескрипторов в mCbvHeap
+    UINT mParticleDescriptorBase = 0;
     UINT mAliveParticles = 0;
 
     void BuildTerrain();
     void UpdateTerrain();
 
     std::unique_ptr<Terrain> mTerrain;
-    UINT mTerrainSrvSlot = 0;           // 3 SRV (высоты, нормали, цвет) в mCbvHeap — после пост-обработки
-    bool mTerrainEnabled = true;        // T
-    bool mTerrainDebugLod = false;      // L — раскраска уровней LOD
-    bool mTerrainWireframe = false;     // K — каркас
-    XMFLOAT3 mFrozenEye = { 0.0f, 0.0f, 0.0f };   // позиция камеры на момент заморозки (F)
-    float mCameraFar = 10000.0f;        // в BuildTerrain увеличивается под размер ландшафта
+    UINT mTerrainSrvSlot = 0;
+    bool mTerrainEnabled = true;
+    bool mTerrainDebugLod = false;
+    bool mTerrainWireframe = false;
+    XMFLOAT3 mFrozenEye = { 0.0f, 0.0f, 0.0f };
+    float mCameraFar = 10000.0f;
 };

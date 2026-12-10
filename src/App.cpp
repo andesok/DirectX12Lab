@@ -42,14 +42,11 @@ bool App::Initialize()
 
     ThrowIfFailed(mCommandList->Reset(mDirectCmdListAlloc.Get(), nullptr));
 
-    BuildModelGeometry("Models/Sponza/sponza.obj", "Models/Sponza/");
-    BuildScatterGeometry();   // куб для разбрасывания
-    BuildSceneObjects();      // Sponza-сабмеши + тысячи кубов + окто-дерево
-
+    //BuildModelGeometry("Models/Sponza/sponza.obj", "Models/Sponza/");
+    BuildSceneObjects();      
     BuildDescriptorHeaps();
     BuildConstantBuffers();
-    BuildShadowResources();   // карта теней, SRV в слоте kShadowSrvSlot, буферы констант
-
+    BuildShadowResources();   
     mPassCB = std::make_unique<UploadBuffer<PassConstants>>(md3dDevice.Get(), 1, true);
     mTessCB = std::make_unique<UploadBuffer<TessellationConstants>>(md3dDevice.Get(), 1, true);
 
@@ -60,12 +57,9 @@ bool App::Initialize()
 
     mPassCB = std::make_unique<UploadBuffer<PassConstants>>(md3dDevice.Get(), 1, true);
 
-    // 1. Направленный свет
-    Light dirLight;
+        Light dirLight;
     dirLight.Type = LIGHT_TYPE_DIRECTIONAL;
-    // Направление теперь нормализуется (UpdateSun). Раньше |{2,-1,0}| = 2.24
-    // фактически усиливало свет, поэтому Strength немного подняли.
-    dirLight.Strength = { 3.0f, 3.0f, 3.0f };
+            dirLight.Strength = { 3.0f, 3.0f, 3.0f };
     dirLight.Direction = { 2.0f, -1.0f, 0.0f };
     mLights.push_back(dirLight);
     mMainLight = &mLights.back();
@@ -88,13 +82,12 @@ bool App::Initialize()
         m4xMsaaState,
         m4xMsaaQuality
     );
+
     mRenderSystem->Initialize();
     mRenderSystem->SetGBuffer(mGBuffer.get());
 
-    BuildParticles();   // буферы частиц, UAV со счётчиками, compute/graphics PSO
-    BuildPostProcess(); // SceneColor + PSO пост-обработки
-    BuildTerrain();     // тайлы карты высот -> текстуры, квадродерево, PSO ландшафта
-
+    BuildPostProcess();
+    BuildTerrain();     
     UINT cbvSrvDescriptorSize = md3dDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     UINT rtvDescriptorSize = md3dDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
@@ -142,19 +135,16 @@ bool App::Initialize()
     const float y = mSceneCenter.y + mRadius * cosf(mPhi);
     mCamera->SetPosition(x, y, z);
     const XMFLOAT3 cameraPosition = mCamera->GetPosition3f();
-    mCamera->LookAt(XMLoadFloat3(&cameraPosition), XMLoadFloat3(&mSceneCenter),
-        XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
+    mCamera->LookAt(XMLoadFloat3(&cameraPosition), XMLoadFloat3(&mSceneCenter), XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
     mCamera->SetLens(kCameraFovY, AspectRatio(), kCameraNear, mCameraFar);
 
-    // Execute the initialization commands.
     ThrowIfFailed(mCommandList->Close());
     ID3D12CommandList* cmdsLists[] = { mCommandList.Get() };
     mCommandQueue->ExecuteCommandLists(_countof(cmdsLists), cmdsLists);
 
-    // Wait until initialization is complete.
     FlushCommandQueue();
     mTextureUploadKeepAlive.clear();
-    mTerrain->ReleaseUploaders();   // копирование на GPU завершено
+    mTerrain->ReleaseUploaders();
     return true;
 }
 
@@ -162,7 +152,6 @@ void App::OnResize()
 {
     D3DApp::OnResize();
 
-    // The window resized, so update the aspect ratio and recompute the projection matrix.
     XMMATRIX P = XMMatrixPerspectiveFovLH(0.25f * MathHelper::Pi, AspectRatio(), 1.0f, 10000.0f);
     XMStoreFloat4x4(&mProj, P);
 
@@ -171,8 +160,7 @@ void App::OnResize()
         mCamera->SetLens(kCameraFovY, AspectRatio(), kCameraNear, mCameraFar);
     }
 
-    // D3DApp::OnResize уже сделал Flush — GPU простаивает, можно пересоздать текстуру
-    if (mPost)
+        if (mPost)
     {
         mPost->OnResize((UINT)mClientWidth, (UINT)mClientHeight);
     }
@@ -182,9 +170,8 @@ void App::Update(const GameTimer& gt)
 {
     if (!mCamera) return;
     float dt = gt.DeltaTime();
-    float speed = 800.0f * dt;
-    if (d3dUtil::IsKeyDown(VK_SHIFT)) speed *= 6.0f;   // ландшафт большой — Shift для быстрого полёта
-
+    float speed = 10.0f * dt;
+    if (d3dUtil::IsKeyDown(VK_SHIFT)) speed *= 6.0f;   
     DirectX::XMVECTOR look = mCamera->GetLook();
     DirectX::XMVECTOR right = mCamera->GetRight();
     DirectX::XMVECTOR up = DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
@@ -203,40 +190,28 @@ void App::Update(const GameTimer& gt)
     mCamera->SetPosition(newPos);
     mCamera->UpdateViewMatrix();
 
-    // ===== Переключатели ДЗ №4 =====
     if (WasKeyPressed('C')) mFrustumCullingEnabled = !mFrustumCullingEnabled;
-    if (WasKeyPressed('O')) mUseOctree = !mUseOctree;
     if (WasKeyPressed('F')) mFreezeFrustum = !mFreezeFrustum;
-    if (WasKeyPressed('I')) mCubesShadowOnly = !mCubesShadowOnly;   // кубы: только тень
-
     XMMATRIX view = mCamera->GetView();
     XMMATRIX proj = mCamera->GetProj();
 
-    // Отсечение + заполнение константных буферов только для видимых объектов
     UpdateCulling(gt.TotalTime());
 
-    // ===== Ландшафт: выбор LOD по квадродереву + отсечение (после UpdateCulling — нужна mCullFrustum) =====
     if (WasKeyPressed('T')) mTerrainEnabled = !mTerrainEnabled;
     if (WasKeyPressed('L')) mTerrainDebugLod = !mTerrainDebugLod;
     if (WasKeyPressed('K')) mTerrainWireframe = !mTerrainWireframe;
-    if (WasKeyPressed(VK_OEM_MINUS)) mTerrain->SetLodDistance(mTerrain->LodDistance() - 0.5f);  // -
-    if (WasKeyPressed(VK_OEM_PLUS))  mTerrain->SetLodDistance(mTerrain->LodDistance() + 0.5f);  // =
+    if (WasKeyPressed(VK_OEM_MINUS)) mTerrain->SetLodDistance(mTerrain->LodDistance() - 0.5f);
+    if (WasKeyPressed(VK_OEM_PLUS))  mTerrain->SetLodDistance(mTerrain->LodDistance() + 0.5f);
     UpdateTerrain();
 
-    // ===== Каскадные тени =====
     if (WasKeyPressed('H')) mShadowsEnabled = !mShadowsEnabled;
     if (WasKeyPressed('V')) mShowCascades = !mShowCascades;
     if (WasKeyPressed('P')) mPcfRadius = (mPcfRadius + 1) % 4;
-    if (WasKeyPressed(VK_OEM_4)) mCascadeLambda = (std::max)(0.0f, mCascadeLambda - 0.1f); // [
-    if (WasKeyPressed(VK_OEM_6)) mCascadeLambda = (std::min)(1.0f, mCascadeLambda + 0.1f); // ]
-
+    if (WasKeyPressed(VK_OEM_4)) mCascadeLambda = (std::max)(0.0f, mCascadeLambda - 0.1f);
+    if (WasKeyPressed(VK_OEM_6)) mCascadeLambda = (std::min)(1.0f, mCascadeLambda + 0.1f); 
+    
     UpdateSun(dt);
     UpdateShadows();
-
-    // ===== Частицы =====
-    if (WasKeyPressed('B')) mFountain.Enabled = !mFountain.Enabled;
-    //UpdateParticles(dt, gt.TotalTime());
-
     UpdatePostProcess();
 
     PassConstants passConstants;
@@ -248,19 +223,15 @@ void App::Update(const GameTimer& gt)
     passConstants.NumLights = (int)mLights.size();
 
 
-    // Обновляем константный буфер
     mPassCB->CopyData(0, passConstants);
 
     UINT lightCount = (UINT)mLights.size();
     if (lightCount > mLightBufferSize)
     {
-        // Если источников больше, чем буфер — расширяем
-        mLightBuffer = std::make_unique<UploadBuffer<Light>>(
-            md3dDevice.Get(), lightCount, false);
+        mLightBuffer = std::make_unique<UploadBuffer<Light>>(md3dDevice.Get(), lightCount, false);
         mLightBufferSize = lightCount;
     }
 
-    // Копируем все источники в буфер
     for (UINT i = 0; i < lightCount; ++i)
     {
         mLightBuffer->CopyData(i, mLights[i]);
@@ -272,14 +243,6 @@ void App::Draw(const GameTimer& gt)
     ThrowIfFailed(mDirectCmdListAlloc->Reset());
     ThrowIfFailed(mCommandList->Reset(mDirectCmdListAlloc.Get(), nullptr));
 
-    // ============================================
-    // -1. ЧАСТИЦЫ: Compute (Update + Emit) до всех графических проходов
-    // ============================================
-    mParticles->Simulate(mCommandList.Get(), mCbvHeap.Get());
-
-    // ============================================
-    // 0. SHADOW PASS: по проходу глубины на каскад
-    // ============================================
     if (mShadowsEnabled)
     {
         mShadowMap->TransitionToDepthWrite(mCommandList.Get());
@@ -301,8 +264,7 @@ void App::Draw(const GameTimer& gt)
         mShadowMap->TransitionToShaderResource(mCommandList.Get());
     }
 
-    mRenderSystem->BeginFrame(mCommandList.Get(), mScreenViewport, mScissorRect,
-        mGBuffer.get(), DepthStencilView());
+    mRenderSystem->BeginFrame(mCommandList.Get(), mScreenViewport, mScissorRect,mGBuffer.get(), DepthStencilView());
 
     ID3D12DescriptorHeap* heaps[] = { mCbvHeap.Get(), mSamplerHeap.Get() };
     mCommandList->SetDescriptorHeaps(_countof(heaps), heaps);
@@ -310,25 +272,16 @@ void App::Draw(const GameTimer& gt)
     UINT descriptorSize = md3dDevice->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    // Рисуем только то, что прошло отсечение (список собран в UpdateCulling)
-    mRenderSystem->DrawItems(mCommandList.Get(),
+        mRenderSystem->DrawItems(mCommandList.Get(),
         mDrawList.data(), (UINT)mDrawList.size(),
         mCbvHeap.Get(), mSamplerHeap.Get());
 
-    // Непрозрачные частицы пишутся в тот же G-Buffer => получают освещение и тени
-    mParticles->Draw(mCommandList.Get());
-
-    // Ландшафт — в тот же G-Buffer: освещение и тени от солнца получает в общем проходе
-    if (mTerrainEnabled)
+        if (mTerrainEnabled)
         mTerrain->Draw(mCommandList.Get(), mTerrainWireframe);
 
-    // ============================================
-    // 2. ТЕССЕЛЯЦИЯ КОЛОДЦА
-    // ============================================
     if (mEnableTessellation && mRenderSystem->GetTessellationPSO() && mTessCB)
     {
-        // Вычисляем адаптивный фактор тесселяции
-        XMFLOAT3 wellCenter = { 0.0f, 0.0f, 0.0f };
+                XMFLOAT3 wellCenter = { 0.0f, 0.0f, 0.0f };
         XMFLOAT3 eyePos = mCamera->GetPosition3f();
 
         float distance = sqrt(
@@ -344,8 +297,7 @@ void App::Draw(const GameTimer& gt)
         float tessFactor = maxTess - (distance - minDist) / (maxDist - minDist) * (maxTess - minTess);
         tessFactor = max(minTess, min(maxTess, tessFactor));
 
-        // Обновляем константы тесселяции
-        XMMATRIX view = mCamera->GetView();
+                XMMATRIX view = mCamera->GetView();
         XMMATRIX proj = mCamera->GetProj();
         XMMATRIX world = XMLoadFloat4x4(&mWorld);
         XMMATRIX worldViewProj = world * view * proj;
@@ -361,36 +313,27 @@ void App::Draw(const GameTimer& gt)
 
         mTessCB->CopyData(0, tessConstants);
 
-        // Привязываем PSO тесселяции
-        mCommandList->SetPipelineState(mRenderSystem->GetTessellationPSO());
+                mCommandList->SetPipelineState(mRenderSystem->GetTessellationPSO());
         mCommandList->SetGraphicsRootSignature(mRenderSystem->GetTessellationRootSig());
 
-        // Константы (слот 0)
-        mCommandList->SetGraphicsRootConstantBufferView(0,
+                mCommandList->SetGraphicsRootConstantBufferView(0,
             mTessCB->Resource()->GetGPUVirtualAddress());
 
-        // ============================================
-        // Слот 1: TEXTURE2DARRAY (один SRV)
-        // ============================================
-        CD3DX12_GPU_DESCRIPTOR_HANDLE texHandle(
+                                CD3DX12_GPU_DESCRIPTOR_HANDLE texHandle(
             mCbvHeap->GetGPUDescriptorHandleForHeapStart(),
-            kTextureSrvBase,  // ← Один SRV для всего массива
-            descriptorSize);
+            kTextureSrvBase,              descriptorSize);
         mCommandList->SetGraphicsRootDescriptorTable(1, texHandle);
 
-        // Слот 2: Семплер
-        mCommandList->SetGraphicsRootDescriptorTable(2,
+                mCommandList->SetGraphicsRootDescriptorTable(2,
             mSamplerHeap->GetGPUDescriptorHandleForHeapStart());
 
-        // Геометрия
-        auto vbv = mGeo->VertexBufferView();
+                auto vbv = mGeo->VertexBufferView();
         auto ibv = mGeo->IndexBufferView();
         mCommandList->IASetVertexBuffers(0, 1, &vbv);
         mCommandList->IASetIndexBuffer(&ibv);
         mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
 
-        // Рисуем колодец
-        for (const auto& submeshInfo : mSubMeshInfos)
+                for (const auto& submeshInfo : mSubMeshInfos)
         {
             if (submeshInfo.name.find("Well") == std::string::npos) continue;
 
@@ -405,12 +348,8 @@ void App::Draw(const GameTimer& gt)
     }
 
 
-    // ============================================
-    // LIGHTING PASS -> Back Buffer
-    // ============================================
-
-    // Переводим back buffer в состояние Render Target
-    auto transition = CD3DX12_RESOURCE_BARRIER::Transition(
+            
+        auto transition = CD3DX12_RESOURCE_BARRIER::Transition(
         CurrentBackBuffer(),
         D3D12_RESOURCE_STATE_PRESENT,
         D3D12_RESOURCE_STATE_RENDER_TARGET
@@ -418,8 +357,7 @@ void App::Draw(const GameTimer& gt)
 
     mCommandList->ResourceBarrier(1, &transition);
 
-    // Очищаем экран
-    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
     mCommandList->ClearRenderTargetView(
         CurrentBackBufferView(),
@@ -428,8 +366,7 @@ void App::Draw(const GameTimer& gt)
         nullptr
     );
 
-    // Теперь освещение рисуется сразу в back buffer
-    auto backBufferRtv = CurrentBackBufferView();
+        auto backBufferRtv = CurrentBackBufferView();
 
     mCommandList->OMSetRenderTargets(
         1,
@@ -438,8 +375,7 @@ void App::Draw(const GameTimer& gt)
         nullptr
     );
 
-    // Deferred Lighting Pass
-    mRenderSystem->EndFrame(
+        mRenderSystem->EndFrame(
         mCommandList.Get(),
         mCbvHeap.Get(),
         mSamplerHeap.Get(),
@@ -452,17 +388,13 @@ void App::Draw(const GameTimer& gt)
         mCascadeCB->Resource()->GetGPUVirtualAddress()
     );
 
-    // Возвращаем back buffer в состояние Present
-    transition = CD3DX12_RESOURCE_BARRIER::Transition(
+        transition = CD3DX12_RESOURCE_BARRIER::Transition(
         CurrentBackBuffer(),
         D3D12_RESOURCE_STATE_RENDER_TARGET,
         D3D12_RESOURCE_STATE_PRESENT
     );
 
     mCommandList->ResourceBarrier(1, &transition);
-
-
-    mParticles->EndFrame(mCommandList.Get());   // ресурсы -> COMMON, swap Append/Consume
 
     ThrowIfFailed(mCommandList->Close());
 
@@ -500,12 +432,9 @@ void App::OnMouseMove(WPARAM btnState, int x, int y)
 void App::BuildDescriptorHeaps()
 {
     const UINT textureDescriptorCount = mUniqueTextureCount > 0 ? mUniqueTextureCount : 1;
-    // После текстур — 4 UAV-дескриптора системы частиц
-    mParticleDescriptorBase = kTextureSrvBase + textureDescriptorCount;
-    // После частиц — 3 SRV пост-обработки: SceneColor, BloomA, BloomB
-    mPostSrvSlot = mParticleDescriptorBase + ParticleSystem::DescriptorCount;
-    // После пост-обработки — 3 SRV ландшафта: высоты, нормали, цвет
-    mTerrainSrvSlot = mPostSrvSlot + PostProcess::SrvCount;
+        mParticleDescriptorBase = kTextureSrvBase + textureDescriptorCount;
+        mPostSrvSlot = mParticleDescriptorBase + ParticleSystem::DescriptorCount;
+        mTerrainSrvSlot = mPostSrvSlot + PostProcess::SrvCount;
     const UINT totalDescriptors = mTerrainSrvSlot + Terrain::SrvCount;
 
     D3D12_DESCRIPTOR_HEAP_DESC cbvHeapDesc;
@@ -515,8 +444,7 @@ void App::BuildDescriptorHeaps()
     cbvHeapDesc.NodeMask = 0;
     ThrowIfFailed(md3dDevice->CreateDescriptorHeap(&cbvHeapDesc, IID_PPV_ARGS(&mCbvHeap)));
 
-    // RTV heap: 2 swap chain + 3 GBuffer
-    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
+        D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
     rtvHeapDesc.NumDescriptors = 5;
     rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
@@ -525,15 +453,13 @@ void App::BuildDescriptorHeaps()
 
 void App::BuildConstantBuffers()
 {
-    // По одному 256-байтному слоту на КАЖДЫЙ объект сцены
-    const UINT objectCount = (std::max)(1u, (UINT)mSceneObjects.size());
+        const UINT objectCount = (std::max)(1u, (UINT)mSceneObjects.size());
     mObjectCB = std::make_unique<UploadBuffer<ObjectConstants>>(md3dDevice.Get(), objectCount, true);
 
     UINT objCBByteSize = d3dUtil::CalcConstantBufferByteSize(sizeof(ObjectConstants));
 
     D3D12_GPU_VIRTUAL_ADDRESS cbAddress = mObjectCB->Resource()->GetGPUVirtualAddress();
-    // Offset to the ith object constant buffer in the buffer.
-    int boxCBufIndex = 0;
+        int boxCBufIndex = 0;
     cbAddress += boxCBufIndex * objCBByteSize;
 
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
@@ -683,8 +609,7 @@ void App::BuildModelGeometry(std::string modelPath, std::string baseDir)
             submesh.IndexCount = static_cast<UINT>(faceIndices.size());
             submesh.StartIndexLocation = startIndex;
             submesh.BaseVertexLocation = 0;
-            // AABB сабмеша по его вершинам (Sponza не трансформируется => это мировой AABB)
-            BoundingBox::CreateFromPoints(submesh.Bounds, faceIndices.size(),
+                        BoundingBox::CreateFromPoints(submesh.Bounds, faceIndices.size(),
                 &vertices[startVertex].Pos, sizeof(Vertex));
             mGeo->DrawArgs[uniqueName] = submesh;
 
@@ -736,328 +661,6 @@ void App::BuildModelGeometry(std::string modelPath, std::string baseDir)
     mUniqueTextureCount = static_cast<UINT>(mSubMeshTextures.size());
 }
 
-void App::BuildModelGeometryLegacy(std::string modelPath, std::string baseDir)
-{
-    tinyobj::attrib_t attrib;
-    std::vector<tinyobj::shape_t> shapes;
-    std::vector<tinyobj::material_t> materials;
-    std::string warn, err;
-
-    bool ret = tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err,
-        modelPath.c_str(), baseDir.c_str());
-
-    if (!ret) {
-        OutputDebugStringA(err.c_str());
-        return;
-    }
-
-    mGeo = std::make_unique<MeshGeometry>();
-    mGeo->Name = "Model";
-
-    std::vector<Vertex> allVertices;
-    std::vector<std::uint32_t> allIndices;
-    mSubMeshInfos.clear();
-
-    // ============================================
-    // 1. СОБИРАЕМ УНИКАЛЬНЫЕ МАТЕРИАЛЫ С ИХ ТЕКСТУРАМИ
-    // ============================================
-    std::unordered_map<std::string, int> materialToIndex;
-    std::vector<SubMeshTextures> uniqueTextures;
-    int nextTextureIndex = 0;
-
-    OutputDebugStringA(("mat_size: " + std::to_string(materials.size()) + "\n").c_str());
-
-    auto GetTexturePath = [&](const std::string& texName) -> std::wstring
-        {
-            if (texName.empty()) return L"";
-
-            std::string basePath = baseDir + texName;
-
-            // Заменяем расширение на .dds
-            size_t dotPos = basePath.rfind('.');
-            if (dotPos != std::string::npos)
-            {
-                std::string ddsPath = basePath.substr(0, dotPos) + ".dds";
-                return std::wstring(ddsPath.begin(), ddsPath.end());
-            }
-
-            return std::wstring(basePath.begin(), basePath.end());
-        };
-
-    for (size_t i = 0; i < materials.size(); i++)
-    {
-        const auto& mat = materials[i];
-
-        OutputDebugStringA(("Material: " + mat.name + "\n").c_str());
-        OutputDebugStringA(("  diffuse_texname: " + mat.diffuse_texname + "\n").c_str());
-
-        if (mat.diffuse_texname.empty()) continue;
-
-        SubMeshTextures tex;
-
-        // Альбедо
-        tex.albedoPath = GetTexturePath(mat.diffuse_texname);
-
-        // Нормаль (если есть)
-        if (!mat.bump_texname.empty())
-        {
-            tex.normalPath = GetTexturePath(mat.bump_texname);
-        }
-        else if (!mat.normal_texname.empty())
-        {
-            tex.normalPath = GetTexturePath(mat.normal_texname);
-        }
-
-        // Высота / Displacement (если есть)
-        // В OBJ обычно нет отдельного поля для height, используем bump_map или displacement_map
-        if (!mat.displacement_texname.empty())
-        {
-            tex.heightPath = GetTexturePath(mat.displacement_texname);
-        }
-        else if (!mat.bump_texname.empty())
-        {
-            tex.heightPath = GetTexturePath(mat.bump_texname); // fallback, если height-карты нет
-        }
-        else
-        {
-            tex.heightPath = L"";
-        }
-
-        tex.arrayIndex = nextTextureIndex;
-        materialToIndex[mat.name] = nextTextureIndex;
-        uniqueTextures.push_back(tex);
-        nextTextureIndex++;
-
-        OutputDebugStringA(("  added texture index: " + std::to_string(nextTextureIndex - 1) + "\n").c_str());
-    }
-
-    OutputDebugStringA(("Unique textures count: " + std::to_string(uniqueTextures.size()) + "\n").c_str());
-
-    // ============================================
-    // 2. ЗАГРУЖАЕМ ГЕОМЕТРИЮ
-    // ============================================
-    for (size_t shapeIdx = 0; shapeIdx < shapes.size(); ++shapeIdx)
-    {
-        const auto& shape = shapes[shapeIdx];
-        int materialId = shape.mesh.material_ids.empty() ? -1 : shape.mesh.material_ids[0];
-
-        SubMeshInfo submeshInfo;
-        submeshInfo.name = shape.name.empty()
-            ? "submesh_" + std::to_string(shapeIdx)
-            : shape.name;
-        OutputDebugStringA(("Processing shape: " + submeshInfo.name + "\n").c_str());
-        // Определяем текстуры для этого submesh
-        if (materialId >= 0 && materialId < (int)materials.size())
-        {
-            submeshInfo.materialName = materials[materialId].name;
-            OutputDebugStringA(("  material: " + submeshInfo.materialName + "\n").c_str());
-            auto it = materialToIndex.find(submeshInfo.materialName);
-            if (it != materialToIndex.end())
-            {
-                int texIndex = it->second;
-                OutputDebugStringA(("  texIndex: " + std::to_string(texIndex) + "\n").c_str());
-
-                // ============================================
-                // ПРОВЕРКА: texIndex не должен выходить за границы
-                // ============================================
-                if (texIndex >= 0 && texIndex < (int)uniqueTextures.size())
-                {
-                    submeshInfo.textures = uniqueTextures[texIndex];
-                    submeshInfo.textureIndex = texIndex;
-                }
-                else
-                {
-                    OutputDebugStringA(("  ERROR: texIndex " + std::to_string(texIndex) +
-                        " out of range! uniqueTextures.size() = " + std::to_string(uniqueTextures.size()) + "\n").c_str());
-                    submeshInfo.textureIndex = 0;
-                }
-            }
-            else
-            {
-                OutputDebugStringA("  material not found in materialToIndex!\n");
-                submeshInfo.textureIndex = 0;
-            }
-        }
-        else
-        {
-            submeshInfo.materialName = "default";
-            submeshInfo.textureIndex = 0;
-            OutputDebugStringA("  no material, using default\n");
-        }
-
-        UINT startVertex = (UINT)allVertices.size();
-        UINT startIndex = (UINT)allIndices.size();
-        OutputDebugStringA(("  startVertex=" + std::to_string(startVertex) +
-            ", startIndex=" + std::to_string(startIndex) + "\n").c_str());
-        OutputDebugStringA(("  indices count=" + std::to_string(shape.mesh.indices.size()) + "\n").c_str());
-
-        std::vector<XMFLOAT3> positions;
-        std::vector<XMFLOAT2> texcoords;
-        std::vector<UINT> indices;
-
-        // Загружаем вершины
-        for (const auto& index : shape.mesh.indices)
-        {
-            Vertex v;
-            if (index.vertex_index >= 0 && index.vertex_index < (int)attrib.vertices.size() / 3)
-            {
-                v.Pos = {
-                    attrib.vertices[3 * index.vertex_index + 0],
-                    attrib.vertices[3 * index.vertex_index + 1],
-                    attrib.vertices[3 * index.vertex_index + 2]
-                };
-            }
-            else
-            {
-                OutputDebugStringA("  WARNING: invalid vertex index!\n");
-                v.Pos = { 0.0f, 0.0f, 0.0f };
-            }
-
-            if (index.normal_index >= 0 && index.normal_index < (int)attrib.normals.size() / 3)
-            {
-                v.Normal = {
-                    attrib.normals[3 * index.normal_index + 0],
-                    attrib.normals[3 * index.normal_index + 1],
-                    attrib.normals[3 * index.normal_index + 2]
-                };
-            }
-            else
-            {
-                v.Normal = { 0.0f, 1.0f, 0.0f };
-            }
-
-            if (index.texcoord_index >= 0 && index.texcoord_index < (int)attrib.texcoords.size() / 2)
-            {
-                v.TexCoord = {
-                    attrib.texcoords[2 * index.texcoord_index + 0],
-                    1.0f - attrib.texcoords[2 * index.texcoord_index + 1]
-                };
-            }
-            else
-            {
-                v.TexCoord = { 0.0f, 0.0f };
-            }
-
-            v.Tangent = { 0.0f, 0.0f, 0.0f };
-            v.TexIndex = submeshInfo.textureIndex;
-
-            allVertices.push_back(v);
-            positions.push_back(v.Pos);
-            texcoords.push_back(v.TexCoord);
-        }
-
-        OutputDebugStringA(("  vertices loaded: " + std::to_string(positions.size()) + "\n").c_str());
-
-        for (size_t i = 0; i < shape.mesh.indices.size(); ++i) {
-            allIndices.push_back(startVertex + (UINT)i);
-            indices.push_back((UINT)i);
-        }
-
-        OutputDebugStringA(("  indices pushed: " + std::to_string(indices.size()) + "\n").c_str());
-
-        // Вычисляем Tangent
-        if (indices.size() >= 3)
-        {
-            for (size_t i = 0; i < indices.size(); i += 3)
-            {
-                UINT i0 = indices[i];
-                UINT i1 = indices[i + 1];
-                UINT i2 = indices[i + 2];
-
-                XMFLOAT3 p0 = positions[i0];
-                XMFLOAT3 p1 = positions[i1];
-                XMFLOAT3 p2 = positions[i2];
-
-                XMFLOAT2 uv0 = texcoords[i0];
-                XMFLOAT2 uv1 = texcoords[i1];
-                XMFLOAT2 uv2 = texcoords[i2];
-
-                XMVECTOR deltaPos1 = XMLoadFloat3(&p1) - XMLoadFloat3(&p0);
-                XMVECTOR deltaPos2 = XMLoadFloat3(&p2) - XMLoadFloat3(&p0);
-
-                float deltaU1 = uv1.x - uv0.x;
-                float deltaV1 = uv1.y - uv0.y;
-                float deltaU2 = uv2.x - uv0.x;
-                float deltaV2 = uv2.y - uv0.y;
-
-                float r = 1.0f / (deltaU1 * deltaV2 - deltaU2 * deltaV1);
-                XMVECTOR tangent = (deltaV2 * deltaPos1 - deltaV1 * deltaPos2) * r;
-                tangent = XMVector3Normalize(tangent);
-
-                for (int j = 0; j < 3; j++)
-                {
-                    UINT idx = indices[i + j];
-                    XMVECTOR currentTangent = XMLoadFloat3(&allVertices[idx].Tangent);
-                    currentTangent += tangent;
-                    XMStoreFloat3(&allVertices[idx].Tangent, currentTangent);
-                }
-            }
-        }
-        else
-        {
-            OutputDebugStringA("  WARNING: not enough indices for tangents!\n");
-        }
-
-        // Нормализуем Tangent
-        for (auto& v : allVertices)
-        {
-            XMVECTOR t = XMLoadFloat3(&v.Tangent);
-            if (XMVector3Length(t).m128_f32[0] > 0.001f)
-            {
-                t = XMVector3Normalize(t);
-                XMStoreFloat3(&v.Tangent, t);
-            }
-            else
-            {
-                v.Tangent = { 1.0f, 0.0f, 0.0f };
-            }
-        }
-
-        SubmeshGeometry submesh;
-        submesh.IndexCount = (UINT)shape.mesh.indices.size();
-        submesh.StartIndexLocation = startIndex;
-        submesh.BaseVertexLocation = 0;
-
-        submeshInfo.indexCount = submesh.IndexCount;
-        submeshInfo.startIndex = startIndex;
-
-        mGeo->DrawArgs[submeshInfo.name] = submesh;
-        mSubMeshInfos.push_back(submeshInfo);
-    }
-
-    // Создаем GPU буферы
-    const UINT vbByteSize = (UINT)allVertices.size() * sizeof(Vertex);
-    const UINT ibByteSize = (UINT)allIndices.size() * sizeof(std::uint32_t);
-
-    mGeo->VertexBufferGPU = d3dUtil::CreateDefaultBuffer(
-        md3dDevice.Get(), mCommandList.Get(),
-        allVertices.data(), vbByteSize, mGeo->VertexBufferUploader);
-
-    mGeo->IndexBufferGPU = d3dUtil::CreateDefaultBuffer(
-        md3dDevice.Get(), mCommandList.Get(),
-        allIndices.data(), ibByteSize, mGeo->IndexBufferUploader);
-
-    mGeo->VertexByteStride = sizeof(Vertex);
-    mGeo->VertexBufferByteSize = vbByteSize;
-    mGeo->IndexFormat = DXGI_FORMAT_R32_UINT;
-    mGeo->IndexBufferByteSize = ibByteSize;
-
-    mUniqueTextureCount = nextTextureIndex;
-
-    // Сохраняем информацию о текстурах для загрузки
-    mSubMeshTextures = uniqueTextures;
-    OutputDebugStringA(("mSubMeshTextures.size() = " + std::to_string(mSubMeshTextures.size()) + "\n").c_str());
-
-    // ============================================
-    // ПРОВЕРКА: выводим все submesh и их индексы
-    // ============================================
-    for (size_t i = 0; i < mSubMeshInfos.size(); i++)
-    {
-        OutputDebugStringA(("SubMesh " + std::to_string(i) + ": " + mSubMeshInfos[i].name +
-            " texIndex=" + std::to_string(mSubMeshInfos[i].textureIndex) + "\n").c_str());
-    }
-}
-
 void App::LoadAllTextures()
 {
     mTextures.clear();
@@ -1094,83 +697,12 @@ void App::LoadAllTextures()
     }
 }
 
-// =====================================================================
-// ДЗ №4
-// =====================================================================
-
 bool App::WasKeyPressed(int vkey)
 {
-    // Срабатывает один раз в момент нажатия (а не каждый кадр, пока держим)
     const bool down = d3dUtil::IsKeyDown(vkey);
     const bool pressed = down && !mKeyWasDown[vkey & 0xFF];
     mKeyWasDown[vkey & 0xFF] = down;
     return pressed;
-}
-
-void App::BuildScatterGeometry()
-{
-    // Единичный куб [-0.5; 0.5]^3, 24 вершины (у каждой грани свои нормали/UV)
-    struct Face { XMFLOAT3 n, u, v; };
-    const Face faces[6] = {
-        { { 0, 0, -1 }, {  1, 0, 0 }, { 0, 1, 0 } },
-        { { 0, 0,  1 }, { -1, 0, 0 }, { 0, 1, 0 } },
-        { { -1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } },
-        { {  1, 0, 0 }, { 0, 0,  1 }, { 0, 1, 0 } },
-        { { 0,  1, 0 }, { 1, 0, 0 }, { 0, 0,  1 } },
-        { { 0, -1, 0 }, { 1, 0, 0 }, { 0, 0, -1 } },
-    };
-
-    std::vector<Vertex> vertices;
-    std::vector<std::uint32_t> indices;
-
-    for (const Face& f : faces)
-    {
-        const XMVECTOR n = XMLoadFloat3(&f.n);
-        const XMVECTOR u = XMLoadFloat3(&f.u);
-        const XMVECTOR v = XMLoadFloat3(&f.v);
-        const XMVECTOR c = n * 0.5f;
-
-        const float su[4] = { -0.5f, -0.5f,  0.5f, 0.5f };
-        const float sv[4] = { -0.5f,  0.5f,  0.5f, -0.5f };
-        const XMFLOAT2 uv[4] = { {0, 1}, {0, 0}, {1, 0}, {1, 1} };
-
-        const std::uint32_t base = (std::uint32_t)vertices.size();
-        for (int i = 0; i < 4; ++i)
-        {
-            Vertex vert = {};
-            XMStoreFloat3(&vert.Pos, c + u * su[i] + v * sv[i]);
-            vert.Normal = f.n;
-            vert.TexCoord = uv[i];
-            vert.Tangent = f.u;
-            vert.TexIndex = 0;
-            vertices.push_back(vert);
-        }
-        // Обход по часовой стрелке при взгляде снаружи (front face в D3D)
-        indices.insert(indices.end(), { base, base + 1, base + 2, base, base + 2, base + 3 });
-    }
-
-    mScatterGeo = std::make_unique<MeshGeometry>();
-    mScatterGeo->Name = "ScatterCube";
-
-    const UINT vbByteSize = (UINT)(vertices.size() * sizeof(Vertex));
-    const UINT ibByteSize = (UINT)(indices.size() * sizeof(std::uint32_t));
-
-    mScatterGeo->VertexBufferGPU = d3dUtil::CreateDefaultBuffer(md3dDevice.Get(), mCommandList.Get(),
-        vertices.data(), vbByteSize, mScatterGeo->VertexBufferUploader);
-    mScatterGeo->IndexBufferGPU = d3dUtil::CreateDefaultBuffer(md3dDevice.Get(), mCommandList.Get(),
-        indices.data(), ibByteSize, mScatterGeo->IndexBufferUploader);
-
-    mScatterGeo->VertexByteStride = sizeof(Vertex);
-    mScatterGeo->VertexBufferByteSize = vbByteSize;
-    mScatterGeo->IndexFormat = DXGI_FORMAT_R32_UINT;
-    mScatterGeo->IndexBufferByteSize = ibByteSize;
-
-    SubmeshGeometry cube;
-    cube.IndexCount = (UINT)indices.size();
-    cube.StartIndexLocation = 0;
-    cube.BaseVertexLocation = 0;
-    cube.Bounds = BoundingBox(XMFLOAT3(0, 0, 0), XMFLOAT3(0.5f, 0.5f, 0.5f));
-    mScatterGeo->DrawArgs["cube"] = cube;
 }
 
 void App::BuildSceneObjects()
@@ -1178,7 +710,6 @@ void App::BuildSceneObjects()
     mSceneObjects.clear();
     mSceneObjects.reserve(mSubMeshInfos.size() + kScatterCount);
 
-    // ---- 1. Сабмеши Sponza — тоже отдельные объекты для отсечения ----
     for (const SubMeshInfo& info : mSubMeshInfos)
     {
         const SubmeshGeometry& sm = mGeo->DrawArgs[info.name];
@@ -1195,52 +726,13 @@ void App::BuildSceneObjects()
         mSceneObjects.push_back(obj);
     }
 
-    // ---- 2. Тысячи кубов, случайно раскиданных внутри Sponza ----
-    std::mt19937 rng(12345); // фиксированное зерно => одинаковая сцена при каждом запуске
-    const XMFLOAT3 size = {
-        mSceneMax.x - mSceneMin.x,
-        mSceneMax.y - mSceneMin.y,
-        mSceneMax.z - mSceneMin.z };
-
-    std::uniform_real_distribution<float> distX(mSceneMin.x + 0.05f * size.x, mSceneMax.x - 0.05f * size.x);
-    std::uniform_real_distribution<float> distY(mSceneMin.y + 0.02f * size.y, mSceneMin.y + 0.75f * size.y);
-    std::uniform_real_distribution<float> distZ(mSceneMin.z + 0.05f * size.z, mSceneMax.z - 0.05f * size.z);
-    std::uniform_real_distribution<float> distScale(mSceneRadius * 0.004f, mSceneRadius * 0.012f);
-    std::uniform_real_distribution<float> distAngle(0.0f, XM_2PI);
-    std::uniform_int_distribution<int> distTex(0, (std::max)(0, mUniqueTextureCount - 1));
-
-    const SubmeshGeometry& cube = mScatterGeo->DrawArgs["cube"];
-
-    for (UINT i = 0; i < kScatterCount; ++i)
-    {
-        const float scale = distScale(rng);
-        const XMMATRIX world =
-            XMMatrixScaling(scale, scale, scale) *
-            XMMatrixRotationRollPitchYaw(distAngle(rng), distAngle(rng), distAngle(rng)) *
-            XMMatrixTranslation(distX(rng), distY(rng), distZ(rng));
-
-        SceneObject obj;
-        obj.Mesh = mScatterGeo.get();
-        obj.IndexCount = cube.IndexCount;
-        obj.StartIndexLocation = cube.StartIndexLocation;
-        obj.BaseVertexLocation = cube.BaseVertexLocation;
-        obj.SRVIndex = kTextureSrvBase + distTex(rng);
-        obj.IsScatter = true;
-        XMStoreFloat4x4(&obj.World, world);
-
-        // Локальный AABB -> мировой AABB (Transform пересчитывает AABB по 8 углам)
-        cube.Bounds.Transform(obj.Bounds, world);
-        mSceneObjects.push_back(obj);
-    }
-
-    // ---- 3. Окто-дерево по мировым AABB ----
     std::vector<BoundingBox> bounds;
     bounds.reserve(mSceneObjects.size());
     for (const SceneObject& obj : mSceneObjects)
         bounds.push_back(obj.Bounds);
 
     const auto t0 = std::chrono::high_resolution_clock::now();
-    mOctree.Build(bounds, /*maxDepth*/ 8, /*maxObjectsPerNode*/ 16);
+    mOctree.Build(bounds, 8, 16);
     const auto t1 = std::chrono::high_resolution_clock::now();
 
     const double buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1258,13 +750,10 @@ void App::UpdateCulling(float totalTime)
     const XMMATRIX proj = mCamera->GetProj();
     const XMMATRIX viewProj = view * proj;
 
-    // Пирамида для отсечения. При «заморозке» остаётся старая —
-    // можно отлететь и посмотреть, что рисуется только её содержимое.
     if (!mFreezeFrustum)
     {
         XMStoreFloat4x4(&mFrozenViewProj, viewProj);
-        mFrozenEye = mCamera->GetPosition3f();   // ландшафт выбирает LOD от этой точки
-    }
+        mFrozenEye = mCamera->GetPosition3f();       }
 
     const auto t0 = std::chrono::high_resolution_clock::now();
 
@@ -1276,19 +765,16 @@ void App::UpdateCulling(float totalTime)
 
     if (!mFrustumCullingEnabled)
     {
-        // Отсечение выключено — рисуем всё
         for (UINT i = 0; i < total; ++i)
             mVisibleObjects.push_back(i);
         mCullStats.Visible = total;
     }
     else if (mUseOctree)
     {
-        // Иерархическое отсечение через окто-дерево
         mOctree.Query(mCullFrustum, mVisibleObjects, mCullStats);
     }
     else
     {
-        // Полный перебор: каждый объект против 6 плоскостей
         for (UINT i = 0; i < total; ++i)
         {
             ++mCullStats.ObjectTests;
@@ -1301,9 +787,6 @@ void App::UpdateCulling(float totalTime)
     const auto t1 = std::chrono::high_resolution_clock::now();
     mCullTimeMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    // ---- Константы и список отрисовки только для видимых ----
-    // GPU простаивает (Draw() заканчивается FlushCommandQueue), поэтому
-    // перезаписывать upload-буфер здесь безопасно.
     const UINT cbByteSize = d3dUtil::CalcConstantBufferByteSize(sizeof(ObjectConstants));
     const D3D12_GPU_VIRTUAL_ADDRESS cbBase = mObjectCB->Resource()->GetGPUVirtualAddress();
 
@@ -1313,12 +796,7 @@ void App::UpdateCulling(float totalTime)
     {
         const SceneObject& obj = mSceneObjects[idx];
         if (mEnableTessellation && obj.IsWell)
-            continue; // колодец рисует проход тесселяции
-
-        // Режим «только тень»: куб не попадает в G-Buffer (на экране его нет),
-        // но в UpdateShadows он по-прежнему добавляется в карты теней
-        if (mCubesShadowOnly && obj.IsScatter)
-            continue;
+            continue; 
 
         const XMMATRIX world = XMLoadFloat4x4(&obj.World);
 
@@ -1340,23 +818,16 @@ void App::UpdateCulling(float totalTime)
         ++slot;
     }
 
-    // ---- Статистика в заголовок окна (обновляется раз в секунду вместе с fps) ----
-    wchar_t caption[256];
-    swprintf_s(caption, L"HW4 | Culling[C]: %s | Octree[O]: %s | Freeze[F]: %s | CubesShadowOnly[I]: %s | Visible: %u/%u | NodeTests: %u | ObjTests: %u | Cull: %.3f ms",
+        wchar_t caption[256];
+    swprintf_s(caption, L"HW4 | Culling[C]: %s | Octree[O]: %s | Freeze[F]: %s | Visible: %u/%u | NodeTests: %u | ObjTests: %u | Cull: %.3f ms",
         mFrustumCullingEnabled ? L"ON" : L"OFF",
         mUseOctree ? L"ON" : L"OFF",
         mFreezeFrustum ? L"ON" : L"OFF",
-        mCubesShadowOnly ? L"ON" : L"OFF",
         mCullStats.Visible, total,
         mCullStats.NodeTests, mCullStats.ObjectTests,
         mCullTimeMs);
     mMainWndCaption = caption;
 }
-
-
-// =====================================================================
-// ДЗ №5: КАСКАДНЫЕ КАРТЫ ТЕНЕЙ
-// =====================================================================
 
 void App::BuildShadowResources()
 {
@@ -1368,9 +839,7 @@ void App::BuildShadowResources()
         CD3DX12_CPU_DESCRIPTOR_HANDLE(mCbvHeap->GetCPUDescriptorHandleForHeapStart(), kShadowSrvSlot, descriptorSize),
         CD3DX12_GPU_DESCRIPTOR_HANDLE(mCbvHeap->GetGPUDescriptorHandleForHeapStart(), kShadowSrvSlot, descriptorSize));
 
-    // Мировые матрицы всех объектов — один раз (сцена статична).
-    // Индекс слота = индекс объекта, поэтому любой каскад может нарисовать любой объект.
-    const UINT objectCount = (std::max)(1u, (UINT)mSceneObjects.size());
+            const UINT objectCount = (std::max)(1u, (UINT)mSceneObjects.size());
     mShadowObjectCB = std::make_unique<UploadBuffer<ShadowObjectConstants>>(md3dDevice.Get(), objectCount, true);
     for (UINT i = 0; i < (UINT)mSceneObjects.size(); ++i)
     {
@@ -1396,22 +865,19 @@ void App::UpdateSun(float dt)
     if (d3dUtil::IsKeyDown(VK_DOWN))  mSunElevation -= rotSpeed;
     mSunElevation = (std::max)(0.15f, (std::min)(1.5f, mSunElevation));
 
-    // Направление, КУДА светит солнце (вниз)
-    const float ce = cosf(mSunElevation);
+        const float ce = cosf(mSunElevation);
     XMVECTOR dir = XMVector3Normalize(XMVectorSet(
         ce * cosf(mSunAzimuth), -sinf(mSunElevation), ce * sinf(mSunAzimuth), 0.0f));
     XMStoreFloat3(&mSunDir, dir);
 
     if (!mLights.empty())
-        mLights[0].Direction = mSunDir;   // тот же вектор уходит в StructuredBuffer света
-}
+        mLights[0].Direction = mSunDir;   }
 
 void App::UpdateShadows()
 {
     if (!mCamera || !mShadowMap) return;
 
-    // ---- 1. Разбиение на каскады и матрицы света ----
-    const BoundingBox sceneBounds = [this]()
+        const BoundingBox sceneBounds = [this]()
         {
             BoundingBox b;
             BoundingBox::CreateFromPoints(b, XMLoadFloat3(&mSceneMin), XMLoadFloat3(&mSceneMax));
@@ -1440,8 +906,7 @@ void App::UpdateShadows()
         splits[c] = mShadowMap->SplitFar(c);
         texels[c] = mShadowMap->TexelWorldSize(c);
 
-        // ---- 2. Отсечение отбрасывающих тень (переиспользуем ДЗ №4) ----
-        mShadowDrawLists[c].clear();
+                mShadowDrawLists[c].clear();
         mShadowCasterCount[c] = 0;
         if (!mShadowsEnabled) continue;
 
@@ -1453,8 +918,7 @@ void App::UpdateShadows()
         }
         else
         {
-            // Ортопроекция тоже даёт z в [0, w] — Frustum работает без изменений
-            Frustum lightFrustum;
+                        Frustum lightFrustum;
             lightFrustum.ExtractFromViewProj(lightViewProj);
 
             if (mUseOctree)
@@ -1484,8 +948,7 @@ void App::UpdateShadows()
         mShadowCasterCount[c] = (UINT)mShadowDrawLists[c].size();
     }
 
-    // ---- 3. Константы для прохода освещения ----
-    for (UINT c = kCascadeCount; c < 4; ++c)
+        for (UINT c = kCascadeCount; c < 4; ++c)
         cc.LightViewProj[c] = MathHelper::Identity4x4();
 
     cc.SplitDepths = { splits[0], splits[1], splits[2], splits[3] };
@@ -1498,8 +961,7 @@ void App::UpdateShadows()
     cc.CascadeCount = (int)kCascadeCount;
     mCascadeCB->CopyData(0, cc);
 
-    // ---- 4. Статистика в заголовок ----
-    wchar_t buf[256];
+        wchar_t buf[256];
     swprintf_s(buf, L" || Shadows[H]: %s | PCF[P]: %s | Lambda[ ]: %.1f | Cascades[V] | Casters: %u/%u/%u/%u | Splits: %.0f/%.0f/%.0f/%.0f",
         mShadowsEnabled ? L"ON" : L"OFF",
         mPcfRadius == 0 ? L"off" : (mPcfRadius == 1 ? L"3x3" : (mPcfRadius == 2 ? L"5x5" : L"7x7")),
@@ -1509,11 +971,6 @@ void App::UpdateShadows()
     mMainWndCaption += buf;
 }
 
-
-// =====================================================================
-// ДЗ №6: GPU-ЧАСТИЦЫ — ФОНТАН В ЦЕНТРЕ СПОНЗЫ
-// =====================================================================
-
 void App::BuildParticles()
 {
     const DXGI_FORMAT gBufferFormats[3] = {
@@ -1521,8 +978,7 @@ void App::BuildParticles()
 
     mParticles = std::make_unique<ParticleSystem>(md3dDevice.Get(), kMaxParticles,
         gBufferFormats, mDepthStencilFormat);
-    mParticles->Initialize(mCommandList.Get());   // command list открыт в Initialize()
-
+    mParticles->Initialize(mCommandList.Get());   
     const UINT descriptorSize = md3dDevice->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     mParticles->BuildDescriptors(
@@ -1596,13 +1052,11 @@ void App::UpdatePostProcess()
     pc.EyePosW = mCamera->GetPosition3f();
     pc.DebugDepthRange = 2.0f * mSceneRadius;
 
-    // Bloom
-    pc.BloomThreshold = 1.0f;
+        pc.BloomThreshold = 1.0f;
     pc.BloomKnee = 1.0f;
     pc.BloomIntensity = 10.0f;
 
-    // Хроматическая аберрация
-    pc.ChromaticStrength = 0.006f;
+        pc.ChromaticStrength = 0.006f;
 
     pc.DebugView = mPostDebugView;
     pc.BloomEnabled = mBloomEnabled ? 1 : 0;
@@ -1618,30 +1072,23 @@ void App::UpdatePostProcess()
     mMainWndCaption += buf;
 }
 
-// =====================================================================
-// ДЗ (TERRAIN): ЛАНДШАФТ — ТАЙЛЫ КАРТЫ ВЫСОТ, КВАДРОДЕРЕВО LOD, FRUSTUM CULLING
-// =====================================================================
-
 void App::BuildTerrain()
 {
     TerrainSettings s;
-    s.Folder = L"Terrain/";                    // тайлы из генератора: height_x0_y0.png, ...
-    s.ShaderPath = L"Shaders/terrain.hlsl";    // поправь, если шейдеры лежат в другой папке
-    // Размеры — относительно Sponza, чтобы не зависеть от единиц модели
-    s.WorldSize = mSceneRadius * 12.0f;        // вся карта
-    s.HeightScale = mSceneRadius * 1.5f;       // перепад высот
-    s.FlattenRadius = mSceneRadius * 1.1f;     // ровная площадка под Sponza (0 — не выравнивать)
-    s.GridDim = 32;                            // общая сетка 33x33 вершины
-    s.LodDistance = 4.0f;                      // меняется клавишами - / =
-
-    // Центр карты — под центром Sponza, поверхность в центре — на уровне её пола
-    const XMFLOAT3 anchor = { mSceneCenter.x, mSceneMin.y, mSceneCenter.z };
+    s.Folder = L"Terrain/";
+    s.ShaderPath = L"Shaders/terrain.hlsl";
+    s.WorldSize = mSceneRadius * 12.0f;
+    s.HeightScale = mSceneRadius * 1.5f;
+    s.FlattenRadius = mSceneRadius * 0.0f;
+    s.GridDim = 32;
+    s.LodDistance = 4.0f;                      
+        const XMFLOAT3 anchor = { mSceneCenter.x, mSceneMin.y, mSceneCenter.z };
     const DXGI_FORMAT rtvFormats[3] = {
         mGBuffer->GetFormat(0), mGBuffer->GetFormat(1), mGBuffer->GetFormat(2) };
 
     mTerrain = std::make_unique<Terrain>();
     mTerrain->Initialize(md3dDevice.Get(), mCommandList.Get(), s, anchor,
-        rtvFormats, mDepthStencilFormat, /*msaa*/ false, 0);
+        rtvFormats, mDepthStencilFormat, false, 0);
 
     const UINT descriptorSize = md3dDevice->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1650,18 +1097,14 @@ void App::BuildTerrain()
         CD3DX12_GPU_DESCRIPTOR_HANDLE(mCbvHeap->GetGPUDescriptorHandleForHeapStart(), mTerrainSrvSlot, descriptorSize),
         descriptorSize);
 
-    // Дальняя плоскость — чтобы ландшафт был виден целиком
-    mCameraFar = (std::max)(10000.0f, s.WorldSize * 1.5f);
+        mCameraFar = (std::max)(10000.0f, s.WorldSize * 1.5f);
 }
 
 void App::UpdateTerrain()
 {
     if (!mTerrain || !mCamera) return;
 
-    // LOD выбирается от mFrozenEye (= камера, пока не нажата F),
-    // отсечение — по mCullFrustum из UpdateCulling (тоже замораживается по F).
-    // Клавиша C выключает отсечение и для ландшафта.
-    const XMMATRIX viewProj = mCamera->GetView() * mCamera->GetProj();
+                const XMMATRIX viewProj = mCamera->GetView() * mCamera->GetProj();
     mTerrain->Update(mFrozenEye, viewProj,
         mFrustumCullingEnabled ? &mCullFrustum : nullptr,
         mTerrainDebugLod);
@@ -1679,5 +1122,4 @@ void App::UpdateTerrain()
         st.DrawCalls, st.NodesCulled, st.NodesVisited,
         perLevel.c_str(),
         mTerrain->SelectMs());
-    mMainWndCaption = buf + mMainWndCaption;   // в начало заголовка, чтобы было видно
-}
+    mMainWndCaption = buf + mMainWndCaption;   }

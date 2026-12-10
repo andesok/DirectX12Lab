@@ -4,16 +4,6 @@
 #include "../framework/UploadBuffer.h"
 #include <cmath>
 
-// ============================================================
-// GPU-система частиц (ДЗ №6)
-//   * два буфера частиц: Consume (текущие) -> Append (выжившие + новые), пинг-понг
-//   * эмиссия и обновление — только в Compute-шейдерах
-//   * отрисовка: VS читает StructuredBuffer, GS разворачивает точку в билборд,
-//     PS пишет непрозрачную частицу в G-Buffer
-//   * число вершин для отрисовки GPU берёт сам (ExecuteIndirect из счётчика Append)
-// ============================================================
-
-// Совпадает со struct Particle в particles_common.hlsli (48 байт)
 struct GpuParticle
 {
     DirectX::XMFLOAT3 Position;
@@ -25,7 +15,6 @@ struct GpuParticle
 };
 static_assert(sizeof(GpuParticle) == 48, "GpuParticle must match HLSL layout");
 
-// Совпадает с cbSim (b0) в particles_cs.hlsl
 struct ParticleSimConstants
 {
     DirectX::XMFLOAT3 EmitterPos = { 0, 0, 0 };
@@ -46,7 +35,6 @@ struct ParticleSimConstants
     float SizeMax = 0.0f;
 };
 
-// Совпадает с cbParticleDraw (b0) в particles_draw.hlsl
 struct ParticleDrawConstants
 {
     DirectX::XMFLOAT4X4 ViewProj;
@@ -55,15 +43,14 @@ struct ParticleDrawConstants
     DirectX::XMFLOAT3 CameraLook;  float pad2;
 };
 
-// Параметры фонтана, задаются из App
 struct FountainSettings
 {
     DirectX::XMFLOAT3 Position = { 0, 0, 0 };
     float FloorY = 0.0f;
-    float EmitRate = 20000.0f;       // частиц в секунду
+    float EmitRate = 20000.0f;
     float SpeedMin = 1000.0f;
     float SpeedMax = 1200.0f;
-    float ConeAngle = 0.25f;         // радианы от вертикали
+    float ConeAngle = 0.25f;
     float EmitterRadius = 5.0f;
     float LifetimeMin = 3.0f;
     float LifetimeMax = 5.0f;
@@ -77,8 +64,7 @@ struct FountainSettings
 class ParticleSystem
 {
 public:
-    static constexpr UINT DescriptorCount = 4;   // UAV: [P0, P1, P1, P0]
-
+    static constexpr UINT DescriptorCount = 4;   
     ParticleSystem(ID3D12Device* device, UINT maxParticles,
         const DXGI_FORMAT gBufferFormats[3], DXGI_FORMAT depthFormat)
         : md3dDevice(device), mMaxParticles(maxParticles), mDepthFormat(depthFormat)
@@ -86,7 +72,6 @@ public:
         for (int i = 0; i < 3; ++i) mGBufferFormats[i] = gBufferFormats[i];
     }
 
-    // Вызывать при открытом command list (записываются начальные копирования)
     void Initialize(ID3D12GraphicsCommandList* cmdList)
     {
         BuildBuffers(cmdList);
@@ -100,8 +85,6 @@ public:
         mDrawCB = std::make_unique<UploadBuffer<ParticleDrawConstants>>(md3dDevice, 1, true);
     }
 
-    // 4 UAV-дескриптора в shader-visible куче. Порядок [P0,P1,P1,P0]:
-    // таблица u0..u1 с начала = (Consume P0, Append P1), со смещения 2 = (Consume P1, Append P0)
     void BuildDescriptors(CD3DX12_CPU_DESCRIPTOR_HANDLE cpu, CD3DX12_GPU_DESCRIPTOR_HANDLE gpu, UINT descriptorSize)
     {
         mUavGpuBase = gpu;
@@ -118,22 +101,19 @@ public:
             uav.Buffer.FirstElement = 0;
             uav.Buffer.NumElements = mMaxParticles;
             uav.Buffer.StructureByteStride = sizeof(GpuParticle);
-            uav.Buffer.CounterOffsetInBytes = 0;          // счётчик — в отдельном ресурсе
-            uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+            uav.Buffer.CounterOffsetInBytes = 0;                      uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
 
             CD3DX12_CPU_DESCRIPTOR_HANDLE h(cpu, (INT)i, descriptorSize);
             md3dDevice->CreateUnorderedAccessView(mParticles[b].Get(), mCounters[b].Get(), &uav, h);
         }
     }
 
-    // CPU-часть кадра: константы симуляции и камеры
     void Update(float dt, float totalTime, const FountainSettings& s,
-        DirectX::FXMMATRIX viewProj, const DirectX::XMFLOAT3& camRight,
-        const DirectX::XMFLOAT3& camUp, const DirectX::XMFLOAT3& camLook)
+    DirectX::FXMMATRIX viewProj, const DirectX::XMFLOAT3& camRight,
+    const DirectX::XMFLOAT3& camUp, const DirectX::XMFLOAT3& camLook)
     {
         using namespace DirectX;
 
-        // Дробное накопление, чтобы при высоком fps эмиссия не обнулялась
         UINT emitCount = 0;
         if (s.Enabled)
         {
@@ -150,8 +130,7 @@ public:
 
         ParticleSimConstants sim;
         sim.EmitterPos = s.Position;
-        sim.DeltaTime = (std::min)(dt, 0.05f);   // защита от скачка dt после паузы
-        sim.Gravity = { 0.0f, -s.Gravity, 0.0f };
+        sim.DeltaTime = (std::min)(dt, 0.05f);           sim.Gravity = { 0.0f, -s.Gravity, 0.0f };
         sim.TotalTime = totalTime;
         sim.FloorY = s.FloorY;
         sim.Bounce = s.Bounce;
@@ -175,14 +154,10 @@ public:
         mDrawCB->CopyData(0, draw);
     }
 
-    // GPU: Update (Consume -> Append) + Emit (Append), затем счётчик -> аргументы отрисовки
     void Simulate(ID3D12GraphicsCommandList* cmd, ID3D12DescriptorHeap* cbvSrvUavHeap)
     {
-        const UINT src = mCurrent;       // Consume
-        const UINT dst = 1 - mCurrent;   // Append
-
-        // ---- 1. Обнуляем счётчик приёмника, копируем число живых в константный буфер ----
-        {
+        const UINT src = mCurrent;               const UINT dst = 1 - mCurrent;   
+                {
             D3D12_RESOURCE_BARRIER b[3] = {
                 Transition(mCounters[dst].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
                 Transition(mCounters[src].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -201,37 +176,30 @@ public:
             cmd->ResourceBarrier(5, b);
         }
 
-        // ---- 2. Общие привязки compute ----
-        ID3D12DescriptorHeap* heaps[] = { cbvSrvUavHeap };
+                ID3D12DescriptorHeap* heaps[] = { cbvSrvUavHeap };
         cmd->SetDescriptorHeaps(1, heaps);
         cmd->SetComputeRootSignature(mComputeRootSig.Get());
         cmd->SetComputeRootConstantBufferView(0, mSimCB->Resource()->GetGPUVirtualAddress());
         cmd->SetComputeRootConstantBufferView(1, mAliveCountCB->GetGPUVirtualAddress());
 
-        // Счётчики Append/Consume работают ТОЛЬКО через descriptor table
-        CD3DX12_GPU_DESCRIPTOR_HANDLE table(mUavGpuBase, src == 0 ? 0 : 2, mDescriptorSize);
+                CD3DX12_GPU_DESCRIPTOR_HANDLE table(mUavGpuBase, src == 0 ? 0 : 2, mDescriptorSize);
         cmd->SetComputeRootDescriptorTable(2, table);
 
-        // ---- 3. Update: каждый поток с id < aliveCount делает один Consume ----
-        cmd->SetPipelineState(mUpdatePSO.Get());
+                cmd->SetPipelineState(mUpdatePSO.Get());
         cmd->Dispatch((mMaxParticles + 255) / 256, 1, 1);
 
-        // Emit тоже пишет в dst — ждём окончания Update
-        {
-            // nullptr = барьер для всех UAV (и буфера частиц, и его счётчика)
-            auto uavBarrier = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+                {
+                        auto uavBarrier = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
             cmd->ResourceBarrier(1, &uavBarrier);
         }
 
-        // ---- 4. Emit: новые частицы Append в dst ----
-        if (mLastEmitCount > 0)
+                if (mLastEmitCount > 0)
         {
             cmd->SetPipelineState(mEmitPSO.Get());
             cmd->Dispatch((mLastEmitCount + 63) / 64, 1, 1);
         }
 
-        // ---- 5. Счётчик dst -> аргументы ExecuteIndirect (+ копия для вывода на CPU) ----
-        {
+                {
             D3D12_RESOURCE_BARRIER b[6] = {
                 Transition(mParticles[dst].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 Transition(mCounters[dst].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -241,8 +209,7 @@ public:
                 Transition(mAliveCountCB.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COMMON) };
             cmd->ResourceBarrier(6, b);
         }
-        // D3D12_DRAW_ARGUMENTS::VertexCountPerInstance — первые 4 байта
-        cmd->CopyBufferRegion(mDrawArgs.Get(), 0, mCounters[dst].Get(), 0, sizeof(UINT));
+                cmd->CopyBufferRegion(mDrawArgs.Get(), 0, mCounters[dst].Get(), 0, sizeof(UINT));
         cmd->CopyBufferRegion(mReadback.Get(), 0, mCounters[dst].Get(), 0, sizeof(UINT));
         {
             D3D12_RESOURCE_BARRIER b[2] = {
@@ -252,8 +219,7 @@ public:
         }
     }
 
-    // Отрисовка в G-Buffer (вызывать внутри geometry pass: RTV G-Buffer + DSV уже установлены)
-    void Draw(ID3D12GraphicsCommandList* cmd)
+        void Draw(ID3D12GraphicsCommandList* cmd)
     {
         const UINT dst = 1 - mCurrent;
 
@@ -263,12 +229,10 @@ public:
         cmd->SetGraphicsRootShaderResourceView(1, mParticles[dst]->GetGPUVirtualAddress());
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
 
-        // Число вершин (= живых частиц) GPU берёт из mDrawArgs — CPU его не знает
-        cmd->ExecuteIndirect(mCommandSignature.Get(), 1, mDrawArgs.Get(), 0, nullptr, 0);
+                cmd->ExecuteIndirect(mCommandSignature.Get(), 1, mDrawArgs.Get(), 0, nullptr, 0);
     }
 
-    // Возвращаем ресурсы в COMMON и меняем буферы местами
-    void EndFrame(ID3D12GraphicsCommandList* cmd)
+        void EndFrame(ID3D12GraphicsCommandList* cmd)
     {
         const UINT dst = 1 - mCurrent;
         D3D12_RESOURCE_BARRIER b[2] = {
@@ -276,11 +240,9 @@ public:
             Transition(mDrawArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON) };
         cmd->ResourceBarrier(2, b);
 
-        mCurrent = dst;   // выжившие стали входом следующего кадра
-    }
+        mCurrent = dst;       }
 
-    // Число живых частиц после прошлого кадра (Draw() делает Flush, так что данные готовы)
-    UINT ReadAliveCount()
+        UINT ReadAliveCount()
     {
         UINT value = 0;
         void* mapped = nullptr;
@@ -322,36 +284,30 @@ private:
         {
             mParticles[i] = CreateBuffer(particleBytes, D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-            // Счётчик Append/Consume — отдельный 4-байтный ресурс
-            mCounters[i] = CreateBuffer(sizeof(UINT), D3D12_HEAP_TYPE_DEFAULT,
+                        mCounters[i] = CreateBuffer(sizeof(UINT), D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         }
 
-        // Число живых для шейдера (root CBV => 256 байт)
-        mAliveCountCB = CreateBuffer(256, D3D12_HEAP_TYPE_DEFAULT,
+                mAliveCountCB = CreateBuffer(256, D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
 
-        // Аргументы DrawInstanced: {VertexCount, InstanceCount=1, StartVertex=0, StartInstance=0}
-        mDrawArgs = CreateBuffer(sizeof(D3D12_DRAW_ARGUMENTS), D3D12_HEAP_TYPE_DEFAULT,
+                mDrawArgs = CreateBuffer(sizeof(D3D12_DRAW_ARGUMENTS), D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
 
-        // Upload: 0 для сброса счётчика + начальные аргументы
-        mZeroUpload = CreateBuffer(256, D3D12_HEAP_TYPE_UPLOAD,
+                mZeroUpload = CreateBuffer(256, D3D12_HEAP_TYPE_UPLOAD,
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
         {
             BYTE* p = nullptr;
             ThrowIfFailed(mZeroUpload->Map(0, nullptr, reinterpret_cast<void**>(&p)));
             ZeroMemory(p, 256);
             D3D12_DRAW_ARGUMENTS args = { 0, 1, 0, 0 };
-            memcpy(p + 16, &args, sizeof(args));   // смещение 16: начальные аргументы
-            mZeroUpload->Unmap(0, nullptr);
+            memcpy(p + 16, &args, sizeof(args));               mZeroUpload->Unmap(0, nullptr);
         }
 
         mReadback = CreateBuffer(sizeof(UINT), D3D12_HEAP_TYPE_READBACK,
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
 
-        // Начальное состояние: счётчики = 0, аргументы = {0,1,0,0}
-        {
+                {
             D3D12_RESOURCE_BARRIER b[3] = {
                 Transition(mCounters[0].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
                 Transition(mCounters[1].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -385,12 +341,9 @@ private:
     void BuildComputeRootSignature()
     {
         CD3DX12_ROOT_PARAMETER params[3];
-        params[0].InitAsConstantBufferView(0);   // b0: параметры симуляции
-        params[1].InitAsConstantBufferView(1);   // b1: число живых частиц
-
+        params[0].InitAsConstantBufferView(0);           params[1].InitAsConstantBufferView(1);   
         CD3DX12_DESCRIPTOR_RANGE uavRange;
-        uavRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0);   // u0 Consume, u1 Append
-        params[2].InitAsDescriptorTable(1, &uavRange);
+        uavRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0);           params[2].InitAsDescriptorTable(1, &uavRange);
 
         CD3DX12_ROOT_SIGNATURE_DESC desc(3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         SerializeAndCreate(md3dDevice, desc, mComputeRootSig);
@@ -414,9 +367,7 @@ private:
     void BuildDrawRootSignature()
     {
         CD3DX12_ROOT_PARAMETER params[2];
-        params[0].InitAsConstantBufferView(0);   // b0: камера
-        params[1].InitAsShaderResourceView(0);   // t0: StructuredBuffer<Particle> (root SRV)
-
+        params[0].InitAsConstantBufferView(0);           params[1].InitAsShaderResourceView(0);   
         CD3DX12_ROOT_SIGNATURE_DESC desc(2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         SerializeAndCreate(md3dDevice, desc, mDrawRootSig);
     }
@@ -428,15 +379,13 @@ private:
         auto ps = d3dUtil::CompileShader(L"Shaders\\particles_draw.hlsl", nullptr, "PS", "ps_5_0");
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pso = {};
-        pso.InputLayout = { nullptr, 0 };         // вершин нет — VS читает буфер по SV_VertexID
-        pso.pRootSignature = mDrawRootSig.Get();
+        pso.InputLayout = { nullptr, 0 };                 pso.pRootSignature = mDrawRootSig.Get();
         pso.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
         pso.GS = { gs->GetBufferPointer(), gs->GetBufferSize() };
         pso.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
         pso.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
         pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        pso.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);          // непрозрачные: без смешивания
-        pso.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        pso.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);                  pso.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
         pso.SampleMask = UINT_MAX;
         pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
         pso.NumRenderTargets = 3;
@@ -458,8 +407,7 @@ private:
         desc.ByteStride = sizeof(D3D12_DRAW_ARGUMENTS);
         desc.NumArgumentDescs = 1;
         desc.pArgumentDescs = &arg;
-        // Только аргументы Draw — root signature не нужна
-        ThrowIfFailed(md3dDevice->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&mCommandSignature)));
+                ThrowIfFailed(md3dDevice->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&mCommandSignature)));
     }
 
     ID3D12Device* md3dDevice = nullptr;
@@ -467,8 +415,7 @@ private:
     DXGI_FORMAT mGBufferFormats[3] = {};
     DXGI_FORMAT mDepthFormat = DXGI_FORMAT_UNKNOWN;
 
-    UINT mCurrent = 0;   // индекс буфера, из которого в этом кадре делается Consume
-
+    UINT mCurrent = 0;   
     Microsoft::WRL::ComPtr<ID3D12Resource> mParticles[2];
     Microsoft::WRL::ComPtr<ID3D12Resource> mCounters[2];
     Microsoft::WRL::ComPtr<ID3D12Resource> mAliveCountCB;
