@@ -258,7 +258,7 @@ private:
     int   mPcfRadius = 1;
     float mCascadeLambda = 0.75f;
     float mShadowNear = 5.0f;
-    float mShadowFar = 4000.0f;
+    float mShadowFar = 10000.0f;
 
     float mSunAzimuth = 0.3f;
     float mSunElevation = 1.2f;

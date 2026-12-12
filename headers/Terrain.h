@@ -46,7 +46,15 @@ struct TerrainSettings
     float FlattenRadius = 0.0f;   // > 0 — выровнять площадку под Sponza
 };
 
-// b0 в terrain.hlsl
+struct TerrainShadowVertex
+{
+    DirectX::XMFLOAT3 Pos;
+    DirectX::XMFLOAT3 Normal;
+    DirectX::XMFLOAT2 TexCoord;
+    DirectX::XMFLOAT3 Tangent;
+    UINT TexIndex = 0;
+};
+
 struct TerrainPassConstants
 {
     DirectX::XMFLOAT4X4 ViewProj = MathHelper::Identity4x4();
@@ -86,6 +94,40 @@ class Terrain
 public:
     static constexpr UINT SrvCount = 3;   // высоты, нормали, цвет
 
+    DirectX::BoundingBox WorldBounds() const
+    {
+        DirectX::XMFLOAT3 minPoint = {
+            mOrigin.x,
+            mBaseY,
+            mOrigin.y
+        };
+
+        DirectX::XMFLOAT3 maxPoint = {
+            mOrigin.x + mTexelWorld * (mWidth - 1),
+            mBaseY + mSettings.HeightScale,
+            mOrigin.y + mTexelWorld * (mHeight - 1)
+        };
+
+        DirectX::BoundingBox bounds;
+
+        DirectX::BoundingBox::CreateFromPoints(
+            bounds,
+            DirectX::XMLoadFloat3(&minPoint),
+            DirectX::XMLoadFloat3(&maxPoint)
+        );
+
+        return bounds;
+    }
+
+    MeshGeometry* ShadowMesh()
+    {
+        return &mShadowGeo;
+    }
+
+    UINT ShadowIndexCount() const
+    {
+        return mShadowIndexCount;
+    }
     // anchor: (x, y, z) — точка, над которой будет центр карты; y — высота пола (Sponza)
     void Initialize(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
         const TerrainSettings& settings, const DirectX::XMFLOAT3& anchor,
@@ -103,6 +145,7 @@ public:
         mQuadtree.SetLodDistance(mSettings.LodDistance);
 
         BuildGridGeometry(cmdList);
+        BuildShadowMesh(cmdList);
         BuildTextures(cmdList);
         BuildPipeline(rtvFormats, dsvFormat, msaa, msaaQuality);
 
@@ -141,6 +184,8 @@ public:
         mUploaders.clear();
         mGeo.VertexBufferUploader = nullptr;
         mGeo.IndexBufferUploader = nullptr;
+        mShadowGeo.VertexBufferUploader = nullptr;
+        mShadowGeo.IndexBufferUploader = nullptr;
     }
 
     // lodEye — откуда выбирать LOD (при заморозке — замороженная камера)
@@ -238,10 +283,104 @@ public:
         return mBaseY + (h0 * (1 - tz) + h1 * tz) * mSettings.HeightScale;
     }
 
+    void BuildShadowMesh(ID3D12GraphicsCommandList* cmdList)
+    {
+        // Начальная детализация теней:
+        // 128x128 квадратов.
+        constexpr UINT cells = 128;
+
+        std::vector<TerrainShadowVertex> vertices;
+        std::vector<std::uint32_t> indices;
+
+        vertices.reserve((cells + 1) * (cells + 1));
+        indices.reserve(cells * cells * 6);
+
+        const float extentX = mTexelWorld * (mWidth - 1);
+        const float extentZ = mTexelWorld * (mHeight - 1);
+
+        for (UINT z = 0; z <= cells; ++z)
+        {
+            for (UINT x = 0; x <= cells; ++x)
+            {
+                const float u = float(x) / float(cells);
+                const float v = float(z) / float(cells);
+
+                const float worldX = mOrigin.x + u * extentX;
+                const float worldZ = mOrigin.y + v * extentZ;
+                const float worldY = HeightAt(worldX, worldZ);
+
+                TerrainShadowVertex vertex = {};
+
+                vertex.Pos = { worldX, worldY, worldZ };
+                vertex.Normal = { 0.0f, 1.0f, 0.0f };
+                vertex.TexCoord = { u, v };
+                vertex.Tangent = { 1.0f, 0.0f, 0.0f };
+                vertex.TexIndex = 0;
+
+                vertices.push_back(vertex);
+            }
+        }
+
+        for (UINT z = 0; z < cells; ++z)
+        {
+            for (UINT x = 0; x < cells; ++x)
+            {
+                const UINT v00 = z * (cells + 1) + x;
+                const UINT v10 = v00 + 1;
+                const UINT v01 = v00 + cells + 1;
+                const UINT v11 = v01 + 1;
+
+                // Такой же порядок треугольников,
+                // как в BuildGridGeometry().
+                indices.push_back(v00);
+                indices.push_back(v01);
+                indices.push_back(v11);
+
+                indices.push_back(v00);
+                indices.push_back(v11);
+                indices.push_back(v10);
+            }
+        }
+
+        mShadowIndexCount = static_cast<UINT>(indices.size());
+
+        const UINT vbSize =
+            static_cast<UINT>(
+                vertices.size() * sizeof(TerrainShadowVertex));
+
+        const UINT ibSize =
+            static_cast<UINT>(
+                indices.size() * sizeof(std::uint32_t));
+
+        mShadowGeo.Name = "TerrainShadow";
+
+        mShadowGeo.VertexBufferGPU =
+            d3dUtil::CreateDefaultBuffer(
+                mDevice,
+                cmdList,
+                vertices.data(),
+                vbSize,
+                mShadowGeo.VertexBufferUploader
+            );
+
+        mShadowGeo.IndexBufferGPU =
+            d3dUtil::CreateDefaultBuffer(
+                mDevice,
+                cmdList,
+                indices.data(),
+                ibSize,
+                mShadowGeo.IndexBufferUploader
+            );
+
+        mShadowGeo.VertexByteStride =
+            sizeof(TerrainShadowVertex);
+
+        mShadowGeo.VertexBufferByteSize = vbSize;
+        mShadowGeo.IndexFormat = DXGI_FORMAT_R32_UINT;
+        mShadowGeo.IndexBufferByteSize = ibSize;
+    }
+
 private:
-    // ================================================================
-    // Загрузка изображений
-    // ================================================================
     template <class T>
     struct Image
     {
@@ -755,6 +894,8 @@ private:
 
     // GPU
     MeshGeometry mGeo;
+    MeshGeometry mShadowGeo;
+    UINT mShadowIndexCount = 0;
     UINT mIndexCount = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> mHeightTex, mNormalTex, mColorTex;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mUploaders;

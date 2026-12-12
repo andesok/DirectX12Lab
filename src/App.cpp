@@ -42,7 +42,7 @@ bool App::Initialize()
 
     ThrowIfFailed(mCommandList->Reset(mDirectCmdListAlloc.Get(), nullptr));
 
-    //BuildModelGeometry("Models/Sponza/sponza.obj", "Models/Sponza/");
+    BuildModelGeometry("Models/Sponza/sponza.obj", "Models/Sponza/");
     BuildSceneObjects();      
     BuildDescriptorHeaps();
     BuildConstantBuffers();
@@ -57,10 +57,10 @@ bool App::Initialize()
 
     mPassCB = std::make_unique<UploadBuffer<PassConstants>>(md3dDevice.Get(), 1, true);
 
-        Light dirLight;
+    Light dirLight;
     dirLight.Type = LIGHT_TYPE_DIRECTIONAL;
-            dirLight.Strength = { 3.0f, 3.0f, 3.0f };
-    dirLight.Direction = { 2.0f, -1.0f, 0.0f };
+    dirLight.Strength = { 5.0f, 5.0f, 5.0f };
+    dirLight.Direction = { 0.0f, 0.0f, 0.0f };
     mLights.push_back(dirLight);
     mMainLight = &mLights.back();
 
@@ -170,7 +170,7 @@ void App::Update(const GameTimer& gt)
 {
     if (!mCamera) return;
     float dt = gt.DeltaTime();
-    float speed = 10.0f * dt;
+    float speed = 1000.0f * dt;
     if (d3dUtil::IsKeyDown(VK_SHIFT)) speed *= 6.0f;   
     DirectX::XMVECTOR look = mCamera->GetLook();
     DirectX::XMVECTOR right = mCamera->GetRight();
@@ -829,32 +829,94 @@ void App::UpdateCulling(float totalTime)
     mMainWndCaption = caption;
 }
 
+
 void App::BuildShadowResources()
 {
-    mShadowMap = std::make_unique<CascadedShadowMap>(md3dDevice.Get(), kShadowMapSize, kCascadeCount);
+    mShadowMap = std::make_unique<CascadedShadowMap>(
+        md3dDevice.Get(),
+        kShadowMapSize,
+        kCascadeCount
+    );
 
-    const UINT descriptorSize = md3dDevice->GetDescriptorHandleIncrementSize(
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT descriptorSize =
+        md3dDevice->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        );
+
     mShadowMap->BuildSrv(
-        CD3DX12_CPU_DESCRIPTOR_HANDLE(mCbvHeap->GetCPUDescriptorHandleForHeapStart(), kShadowSrvSlot, descriptorSize),
-        CD3DX12_GPU_DESCRIPTOR_HANDLE(mCbvHeap->GetGPUDescriptorHandleForHeapStart(), kShadowSrvSlot, descriptorSize));
+        CD3DX12_CPU_DESCRIPTOR_HANDLE(
+            mCbvHeap->GetCPUDescriptorHandleForHeapStart(),
+            kShadowSrvSlot,
+            descriptorSize
+        ),
+        CD3DX12_GPU_DESCRIPTOR_HANDLE(
+            mCbvHeap->GetGPUDescriptorHandleForHeapStart(),
+            kShadowSrvSlot,
+            descriptorSize
+        )
+    );
 
-            const UINT objectCount = (std::max)(1u, (UINT)mSceneObjects.size());
-    mShadowObjectCB = std::make_unique<UploadBuffer<ShadowObjectConstants>>(md3dDevice.Get(), objectCount, true);
-    for (UINT i = 0; i < (UINT)mSceneObjects.size(); ++i)
+    const UINT sceneObjectCount =
+        static_cast<UINT>(mSceneObjects.size());
+
+    const UINT terrainSlot = sceneObjectCount;
+
+    const UINT objectCount = sceneObjectCount + 1;
+
+    mShadowObjectCB =
+        std::make_unique<UploadBuffer<ShadowObjectConstants>>(
+            md3dDevice.Get(),
+            objectCount,
+            true
+        );
+
+    for (UINT i = 0; i < sceneObjectCount; ++i)
     {
-        ShadowObjectConstants c;
-        XMStoreFloat4x4(&c.World, XMMatrixTranspose(XMLoadFloat4x4(&mSceneObjects[i].World)));
+        ShadowObjectConstants c = {};
+
+        XMStoreFloat4x4(
+            &c.World,
+            XMMatrixTranspose(
+                XMLoadFloat4x4(&mSceneObjects[i].World)
+            )
+        );
+
         mShadowObjectCB->CopyData(i, c);
     }
 
-    mShadowPassCB = std::make_unique<UploadBuffer<ShadowPassConstants>>(md3dDevice.Get(), kCascadeCount, true);
-    mCascadeCB = std::make_unique<UploadBuffer<CascadeConstants>>(md3dDevice.Get(), 1, true);
+    ShadowObjectConstants terrainConstants = {};
+
+    XMStoreFloat4x4(
+        &terrainConstants.World,
+        XMMatrixTranspose(XMMatrixIdentity())
+    );
+
+    mShadowObjectCB->CopyData(
+        terrainSlot,
+        terrainConstants
+    );
+    mShadowPassCB =
+        std::make_unique<UploadBuffer<ShadowPassConstants>>(
+            md3dDevice.Get(),
+            kCascadeCount,
+            true
+        );
+
+    mCascadeCB =
+        std::make_unique<UploadBuffer<CascadeConstants>>(
+            md3dDevice.Get(),
+            1,
+            true
+        );
 
     for (auto& list : mShadowDrawLists)
-        list.reserve(mSceneObjects.size());
-    mShadowCasters.reserve(mSceneObjects.size());
+    {
+        list.reserve(objectCount);
+    }
+
+    mShadowCasters.reserve(sceneObjectCount);
 }
+
 
 void App::UpdateSun(float dt)
 {
@@ -875,17 +937,45 @@ void App::UpdateSun(float dt)
 
 void App::UpdateShadows()
 {
-    if (!mCamera || !mShadowMap) return;
+    if (!mCamera || !mShadowMap)
+        return;
 
-        const BoundingBox sceneBounds = [this]()
-        {
-            BoundingBox b;
-            BoundingBox::CreateFromPoints(b, XMLoadFloat3(&mSceneMin), XMLoadFloat3(&mSceneMax));
-            return b;
-        }();
+    BoundingBox sceneBounds;
 
-    mShadowMap->UpdateCascades(mCamera->GetView(), kCameraFovY, AspectRatio(), kCameraNear,
-        mShadowNear, mShadowFar, mCascadeLambda, mSunDir, sceneBounds);
+    BoundingBox::CreateFromPoints(
+        sceneBounds,
+        XMLoadFloat3(&mSceneMin),
+        XMLoadFloat3(&mSceneMax)
+    );
+
+    if (mTerrainEnabled && mTerrain)
+    {
+        const BoundingBox terrainBounds =
+            mTerrain->WorldBounds();
+
+        BoundingBox mergedBounds;
+
+        BoundingBox::CreateMerged(
+            mergedBounds,
+            sceneBounds,
+            terrainBounds
+        );
+
+        sceneBounds = mergedBounds;
+    }
+
+    mShadowMap->UpdateCascades(
+        mCamera->GetView(),
+        kCameraFovY,
+        AspectRatio(),
+        kCameraNear,
+        mShadowNear,
+        mShadowFar,
+        mCascadeLambda,
+        mSunDir,
+        sceneBounds
+    );
+
 
     CascadeConstants cc;
     float splits[4] = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
@@ -944,6 +1034,25 @@ void App::UpdateShadows()
             item.BaseVertexLocation = obj.BaseVertexLocation;
             item.CBAddress = objCBBase + (UINT64)idx * objCBSize;
             mShadowDrawLists[c].push_back(item);
+        }
+        if (mTerrainEnabled && mTerrain &&
+            mTerrain->ShadowIndexCount() > 0)
+        {
+            RenderItem terrainItem = {};
+
+            terrainItem.Mesh = mTerrain->ShadowMesh();
+            terrainItem.IndexCount = mTerrain->ShadowIndexCount();
+
+            terrainItem.StartIndexLocation = 0;
+            terrainItem.BaseVertexLocation = 0;
+
+            const UINT terrainSlot =
+                static_cast<UINT>(mSceneObjects.size());
+
+            terrainItem.CBAddress =
+                objCBBase + UINT64(terrainSlot) * objCBSize;
+
+            mShadowDrawLists[c].push_back(terrainItem);
         }
         mShadowCasterCount[c] = (UINT)mShadowDrawLists[c].size();
     }
